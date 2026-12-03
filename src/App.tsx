@@ -8,16 +8,18 @@ import { TraceLog } from './components/TraceLog';
 import { BreakpointPanel } from './components/BreakpointPanel';
 import { SavePanel } from './components/SavePanel';
 import { BenchmarkPanel } from './components/BenchmarkPanel';
+import { ReverseDebugPanel } from './components/ReverseDebugPanel';
 import { HelpCard } from './components/HelpCard';
 import { describePause } from './components/pauseText';
 import { PRESETS } from './vm/presets';
 import type { SavedSessionRecord } from './vm/storage';
 import { hex2, hex4 } from './vm/util';
 
-type TabKey = 'explain' | 'trace' | 'bp' | 'save' | 'bench';
+type TabKey = 'explain' | 'reverse' | 'trace' | 'bp' | 'save' | 'bench';
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'explain', label: '指令解释' },
+  { key: 'reverse', label: '反向调试' },
   { key: 'trace', label: '执行日志' },
   { key: 'bp', label: '断点' },
   { key: 'save', label: '存档（IndexedDB）' },
@@ -34,6 +36,8 @@ export function App() {
   const [presetId, setPresetId] = useState<string>(studio.snap.program?.id ?? PRESETS[0].id);
   const [tab, setTab] = useState<TabKey>('explain');
   const editorRef = useRef<CodeEditorHandle>(null);
+  /** 从内存详情跳转到反向调试页的预填查询（nonce 触发面板 effect） */
+  const [reversePrefill, setReversePrefill] = useState<{ addr: number; nonce: number } | null>(null);
 
   const lastEvent = s.events.length > 0 ? s.events[s.events.length - 1] : null;
   const pcLine =
@@ -95,6 +99,12 @@ export function App() {
   const handleRestored = (rec: SavedSessionRecord) => {
     setDraft(rec.source);
     setProgramName(rec.programName);
+  };
+
+  /** 内存详情 → 反向调试页：预填地址并自动查询上一次写入。 */
+  const handleReverseFind = (addr: number) => {
+    setTab('reverse');
+    setReversePrefill({ addr, nonce: Date.now() });
   };
 
   const running = s.debug.status === 'running';
@@ -304,9 +314,14 @@ export function App() {
                       0x{hex4(selectedValue)} · u16
                     </div>
                     <div className="mem-sel-bin">{selectedValue.toString(2).padStart(16, '0')}₂</div>
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => studio.selectAddr(null)}>
-                      取消选中
-                    </button>
+                    <div className="mem-sel-actions">
+                      <button type="button" className="btn btn-accent btn-sm" onClick={() => handleReverseFind(selectedAddr)} title="切换到反向调试页，查询该地址上一次实际写入">
+                        反向查 [{selectedAddr}] 写入
+                      </button>
+                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => studio.selectAddr(null)}>
+                        取消选中
+                      </button>
+                    </div>
                   </div>
                 )}
                 <div className="mem-recent">
@@ -363,6 +378,7 @@ export function App() {
             </div>
             <div className="tab-content">
               {tab === 'explain' ? <ExplainPanel studio={studio} /> : null}
+              {tab === 'reverse' ? <ReverseDebugPanel studio={studio} prefill={reversePrefill} /> : null}
               {tab === 'trace' ? <TraceLog studio={studio} /> : null}
               {tab === 'bp' ? <BreakpointPanel studio={studio} /> : null}
               {tab === 'save' ? <SavePanel studio={studio} onRestored={handleRestored} /> : null}

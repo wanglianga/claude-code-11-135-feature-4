@@ -21,6 +21,15 @@ import {
   stepCompiled,
   stepDecode,
 } from './engine';
+import {
+  HistoryCorruptionError,
+  HistorySegment,
+  HistoryStorageMode,
+  HistoryView,
+  NewWatchSpec,
+  PatchEditInput,
+  WatchHit,
+} from './history';
 import { DEFAULT_PRESET } from './presets';
 import {
   createSessionRecord,
@@ -37,7 +46,10 @@ import {
   EngineMode,
   LoadedProgram,
   MachineState,
+  PauseReason,
+  RegIndex,
   SourceError,
+  StepResult,
   TraceEvent,
 } from './types';
 import { clampInt, sleep, yieldToUi } from './util';
@@ -70,6 +82,8 @@ export interface StudioSnapshot {
   saves: SavedSessionMeta[];
   savesLoaded: boolean;
   notice: Notice | null;
+  /** 反向调试历史视图模型（分支树/步骤位置/观察/统计/损坏标记） */
+  historyView: HistoryView | null;
 }
 
 function initialSnapshot(): StudioSnapshot {
@@ -91,6 +105,7 @@ function initialSnapshot(): StudioSnapshot {
     saves: [],
     savesLoaded: false,
     notice: null,
+    historyView: null,
   };
 }
 
@@ -102,6 +117,15 @@ export class Studio {
   private listeners = new Set<() => void>();
   private bpLines = new Set<number>();
   private compiled: CompiledProgram | null = null;
+
+  /**
+   * 反向调试历史段（与当前装载映像绑定）。
+   * 每次成功提交的指令都写入；回退/跳转/补丁/分支都通过它重建状态。
+   */
+  history: HistorySegment | null = null;
+  /** 历史保存策略（跨装载保留为用户设置；新段生效） */
+  private historyMode: HistoryStorageMode = 'delta';
+  private historyInterval = 64;
 
   /** 装载代次：每次成功/失败的装载尝试与重置都会 +1，旧循环据此退出。 */
   private generation = 0;
@@ -123,11 +147,16 @@ export class Studio {
   }
 
   private emit(): void {
-    this.snap = { ...this.snap, version: this.snap.version + 1 };
+    this.snap = {
+      ...this.snap,
+      version: this.snap.version + 1,
+      historyView: this.history ? this.history.describe() : this.snap.historyView,
+    };
     this.listeners.forEach((l) => l());
   }
 
-  private notify(kind: Notice['kind'], text: string): void {
+  /** 对外可见的提示入口（面板表单校验等使用）；内部动作也走这里。 */
+  notify(kind: Notice['kind'], text: string): void {
     this.noticeNonce += 1;
     this.snap = { ...this.snap, notice: { kind, text, nonce: this.noticeNonce } };
     this.emit();
@@ -165,6 +194,11 @@ export class Studio {
 
     const program = result.program;
     this.compiled = compileBlocks(program);
+    // 历史段绑定本次装载映像与初态：重装另开记录，旧分支/旧步骤号不套到新程序
+    this.history = new HistorySegment(program, {
+      mode: this.historyMode,
+      interval: this.historyInterval,
+    });
     this.snap = {
       ...this.snap,
       program,
@@ -176,23 +210,29 @@ export class Studio {
       breakpointLines: [...this.bpLines].sort((a, b) => a - b),
       bench: null,
       benchRunning: false,
+      historyView: this.history.describe(),
     };
     this.emit();
     return { ok: true, program };
   }
 
-  /** 重置回“装载初态”：保留程序、断点与设置，机器态全零、PC=0。 */
+  /** 重置回“装载初态”：保留程序、断点与设置，机器态全零、PC=0；历史另开一段。 */
   reset(): void {
     if (!this.snap.program) return;
     this.generation += 1;
     this.runToken += 1;
     this.cancelRequested = true;
     this.bypassPc = null;
+    this.history = new HistorySegment(this.snap.program, {
+      mode: this.historyMode,
+      interval: this.historyInterval,
+    });
     this.snap = {
       ...this.snap,
       machine: createInitialMachine(),
       debug: { status: 'ready', reason: null },
       events: [],
+      historyView: this.history.describe(),
     };
     this.emit();
   }
@@ -227,6 +267,230 @@ export class Studio {
     this.emit();
   }
 
+  // ---- 反向调试（时间旅行：回退 / 跳转 / 重放 / 观察 / 分支补丁） ------------
+
+  /** 把一条已提交指令写入历史；校验/损坏时把工作台切到历史错误并返回 false。 */
+  private recordHistory(result: StepResult): boolean {
+    if (!this.history) return true;
+    try {
+      this.history.recordStep(result);
+      return true;
+    } catch (e) {
+      this.handleHistoryFailure(e);
+      return false;
+    }
+  }
+
+  /** 历史校验失败：标记损坏、进入 history 错误暂停，绝不以近似状态继续。 */
+  private handleHistoryFailure(e: unknown): void {
+    const detail =
+      e instanceof HistoryCorruptionError
+        ? e.message
+        : `反向历史操作失败：${e instanceof Error ? e.message : String(e)}`;
+    this.snap = {
+      ...this.snap,
+      debug: { status: 'error', reason: { kind: 'history', detail } },
+    };
+    this.notify('error', detail);
+  }
+
+  /** 把历史导航得到的机器态同步到工作台；HALT 视图映射为 halted，其余为反向暂停。 */
+  private syncHistoryMachine(machine: MachineState, kind: 'reverse' | 'patch'): void {
+    const pos = this.history?.describe().position ?? null;
+    const reason: PauseReason = machine.halted
+      ? { kind: 'halt', line: pos?.line, pc: pos?.pc ?? machine.pc, seq: pos?.seq }
+      : { kind, pc: machine.pc, line: pos?.line, seq: pos?.seq };
+    this.snap = {
+      ...this.snap,
+      machine,
+      debug: machine.halted ? { status: 'halted', reason } : { status: 'paused', reason },
+    };
+    this.emit();
+  }
+
+  /** 回一步：用本步记录的旧值逆推到上一已记录步骤（HALT 也可回退）。 */
+  historyBack(): void {
+    if (!this.history || this.snap.debug.status === 'running') return;
+    try {
+      const r = this.history.back();
+      if (!r) {
+        this.notify('info', '已经回到装载初态（步骤 #0），不能再回退。');
+        return;
+      }
+      this.syncHistoryMachine(r.machine, 'reverse');
+    } catch (e) {
+      this.handleHistoryFailure(e);
+    }
+  }
+
+  /** 向前一步：沿当前分支已记录路径增量重放到下一节点并校验摘要。 */
+  historyForward(): void {
+    if (!this.history || this.snap.debug.status === 'running') return;
+    try {
+      const r = this.history.forward();
+      if (!r) {
+        this.notify('info', '已经是当前分支的最新记录；可“重放到最新”，或直接单步/运行从当前态继续。');
+        return;
+      }
+      this.syncHistoryMachine(r.machine, 'reverse');
+    } catch (e) {
+      this.handleHistoryFailure(e);
+    }
+  }
+
+  /** 向前重放到当前分支头部，返回推进的节点数。 */
+  historyReplayToHead(): number {
+    if (!this.history || this.snap.debug.status === 'running') return 0;
+    try {
+      const r = this.history.replayToHead();
+      this.syncHistoryMachine(r.machine, 'reverse');
+      this.notify('success', `向前重放完成：沿已记录路径推进 ${r.advanced} 个节点，逐节点摘要校验通过。`);
+      return r.advanced;
+    } catch (e) {
+      this.handleHistoryFailure(e);
+      return 0;
+    }
+  }
+
+  /** 跳到当前分支路径上的指定连续步骤号。 */
+  historySeek(seq: number): void {
+    if (!this.history || this.snap.debug.status === 'running') return;
+    try {
+      const r = this.history.seekSeq(seq);
+      this.syncHistoryMachine(r.machine, 'reverse');
+    } catch (e) {
+      if (e instanceof HistoryCorruptionError) this.handleHistoryFailure(e);
+      else this.notify('error', e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  /** 精确跳到某个历史节点（观察命中跳转）。 */
+  historySeekNode(nodeId: string): void {
+    if (!this.history || this.snap.debug.status === 'running') return;
+    try {
+      const r = this.history.seekNode(nodeId);
+      this.syncHistoryMachine(r.machine, 'reverse');
+    } catch (e) {
+      if (e instanceof HistoryCorruptionError) this.handleHistoryFailure(e);
+      else this.notify('error', e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  /** 在分支树中切换查看某分支头部（旧未来只读可比较）。 */
+  historyViewBranch(branchId: string): void {
+    if (!this.history || this.snap.debug.status === 'running') return;
+    try {
+      const r = this.history.viewBranchHead(branchId);
+      this.syncHistoryMachine(r.machine, 'reverse');
+    } catch (e) {
+      if (e instanceof HistoryCorruptionError) this.handleHistoryFailure(e);
+      else this.notify('error', e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  /**
+   * 回退后修改寄存器/内存：记录显式补丁步骤并开新分支。
+   * 旧分支未来保持只读；之后的单步/运行从补丁态开始，仍受预算与断点约束。
+   */
+  historyApplyPatch(inputs: PatchEditInput[]): void {
+    if (!this.history || this.snap.debug.status === 'running') return;
+    try {
+      const r = this.history.applyPatch(inputs);
+      this.syncHistoryMachine(r.machine, 'patch');
+      this.notify(
+        'success',
+        `已记录「${r.node.patch?.label ?? '调试补丁'}」并开启新分支「${r.branch.name}」；旧分支未来只读保留可比较，重新执行将从补丁后的当前态开始。`,
+      );
+    } catch (e) {
+      if (e instanceof HistoryCorruptionError) this.handleHistoryFailure(e);
+      else this.notify('error', e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  /** 删除分支子树并回收独占检查点；共享检查点的其他分支不受影响。 */
+  historyDeleteBranch(branchId: string): void {
+    if (!this.history) return;
+    try {
+      const r = this.history.deleteBranch(branchId);
+      if (r.machine) this.syncHistoryMachine(r.machine, 'reverse');
+      else this.emit();
+      this.notify(
+        'info',
+        `已删除分支 ${r.deleted.join('、')}，回收 ${r.removedCheckpoints} 个独占检查点；仍被其他分支共享的检查点已保留。`,
+      );
+    } catch (e) {
+      this.notify('error', e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  /** 切换历史保存策略（仅影响之后记录的节点；已有节点载荷不变）。 */
+  historySetStorageMode(mode: HistoryStorageMode, interval?: number): void {
+    this.historyMode = mode;
+    if (interval !== undefined) this.historyInterval = clampInt(interval, 1, 100_000);
+    this.history?.setStorageMode(mode, this.historyInterval);
+    this.emit();
+  }
+
+  /** 按地址找上一次实际 STORE 写入（含同值写）。 */
+  historyLastWrite(addr: number): WatchHit | null {
+    return this.history?.findLastWrite(addr) ?? null;
+  }
+
+  /** 列出某地址的全部 STORE 写入（时间正序，含同值写）。 */
+  historyListWrites(addr: number): WatchHit[] {
+    return this.history?.listWrites(addr) ?? [];
+  }
+
+  /** 按地址找上一次值改变（跳过同值写）。 */
+  historyLastMemChange(addr: number): WatchHit | null {
+    return this.history?.findLastMemChange(addr) ?? null;
+  }
+
+  /** 条件观察：寄存器等于常量的最近命中步。 */
+  historyLastRegConst(reg: number, value: number): WatchHit | null {
+    return this.history?.findLastRegConst(reg as RegIndex, value) ?? null;
+  }
+
+  historyAddWatch(spec: NewWatchSpec): void {
+    if (!this.history) return;
+    try {
+      this.history.addWatch(spec);
+      this.emit();
+    } catch (e) {
+      this.notify('error', e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  historyRemoveWatch(id: string): void {
+    this.history?.removeWatch(id);
+    this.emit();
+  }
+
+  historyCheckWatch(id: string): WatchHit | null {
+    if (!this.history) return null;
+    try {
+      const hit = this.history.checkWatch(id);
+      this.emit();
+      return hit;
+    } catch (e) {
+      this.notify('error', e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  }
+
+  /** 全路径重放校验；通过/失败都给出真实结论。 */
+  historyVerify(): boolean {
+    if (!this.history) return false;
+    try {
+      const r = this.history.verifyFullLineage();
+      this.notify('success', `历史完整性校验通过：沿当前分支重放/应用 ${r.checked} 个节点（终态 ${r.finalSteps} 步），摘要与 STORE 旧值全部吻合。`);
+      return true;
+    } catch (e) {
+      this.handleHistoryFailure(e);
+      return false;
+    }
+  }
+
   // ---- 单步（永远走逐条参考解码，解释最完整） ------------------------------
 
   stepOnce(): void {
@@ -247,20 +511,24 @@ export class Studio {
         events,
         debug: { status: 'error', reason: { kind: 'fetch', pc: result.machine.pc, length: program.instructions.length } },
       };
-    } else if (result.machine.halted) {
-      this.snap = {
-        ...this.snap,
-        machine: result.machine,
-        events,
-        debug: { status: 'halted', reason: { kind: 'halt', line: result.event.line, pc: result.event.pc } },
-      };
     } else {
-      this.snap = {
-        ...this.snap,
-        machine: result.machine,
-        events,
-        debug: { status: 'paused', reason: { kind: 'step', line: result.event.line, pc: result.event.pc } },
-      };
+      // 成功提交的指令进入反向历史（回退过则自动 fork 新分支）；损坏则停止
+      if (!this.recordHistory(result)) return;
+      if (result.machine.halted) {
+        this.snap = {
+          ...this.snap,
+          machine: result.machine,
+          events,
+          debug: { status: 'halted', reason: { kind: 'halt', line: result.event.line, pc: result.event.pc, seq: result.machine.steps } },
+        };
+      } else {
+        this.snap = {
+          ...this.snap,
+          machine: result.machine,
+          events,
+          debug: { status: 'paused', reason: { kind: 'step', line: result.event.line, pc: result.event.pc, seq: result.machine.steps } },
+        };
+      }
     }
     this.emit();
   }
@@ -355,6 +623,10 @@ export class Studio {
         return;
       }
 
+      // 成功提交即写入反向历史；若当前停在回退位置，历史段自动 fork 新分支。
+      // 新分支续跑仍走同一个循环，断点门与本轮预算照常生效。
+      if (!this.recordHistory(result)) return;
+
       remaining -= 1;
       this.snap = {
         ...this.snap,
@@ -366,7 +638,10 @@ export class Studio {
       if (result.machine.halted) {
         this.snap = {
           ...this.snap,
-          debug: { status: 'halted', reason: { kind: 'halt', line: result.event.line, pc: result.event.pc } },
+          debug: {
+            status: 'halted',
+            reason: { kind: 'halt', line: result.event.line, pc: result.event.pc, seq: result.machine.steps },
+          },
         };
         this.emit();
         return;
@@ -448,6 +723,7 @@ export class Studio {
       steps: this.snap.machine.steps,
       machine: this.snap.machine,
       debug: this.snap.debug,
+      history: this.history ? this.history.toJSON() : null,
     });
     try {
       await putSession(record);
@@ -487,13 +763,42 @@ export class Studio {
       return null;
     }
 
-    // loadSource 会使旧循环失效并重置到初态，随后我们用存档机器态覆盖
+    // loadSource 会使旧循环失效并建立绑定本程序的空历史段；随后用存档历史/机器态覆盖
     this.loadSource(record.source, record.programName);
     const restoredMachine = sanitizeMachine(record.machine, assembled.program.instructions.length);
-    const machine: MachineState = restoredMachine ?? createInitialMachine();
+    let machine: MachineState = restoredMachine ?? createInitialMachine();
+
+    let historyCorrupt = false;
+    let historyMessage = '';
+    if (record.history) {
+      try {
+        const seg = HistorySegment.fromJSON(record.history, assembled.program);
+        this.history = seg;
+        if (seg.corruption) {
+          // 结构/摘要校验已发现损坏：保留存档机器态，但历史段标记损坏并停止历史调试
+          historyCorrupt = true;
+          historyMessage = seg.corruption.reason;
+        } else {
+          // 按保存的回退位置重建机器态（内含检查点/重放校验），与存档机器态同源
+          machine = seg.restoreViewMachine();
+        }
+      } catch (e) {
+        historyCorrupt = true;
+        historyMessage = e instanceof Error ? e.message : String(e);
+        this.history = new HistorySegment(assembled.program, {
+          mode: this.historyMode,
+          interval: this.historyInterval,
+        });
+      }
+    } else if (this.history) {
+      // 旧版存档没有历史段：用存档完整机器态播种一个恢复锚点，保证后续回退/单步自洽
+      this.history.adoptRestoredMachine(machine);
+    }
+
     // 存档时若恰好在运行态（快照瞬间），恢复后转为“已恢复暂停”，由用户决定继续
-    const debug: DebugState =
-      record.debug && record.debug.status === 'running'
+    const debug: DebugState = historyCorrupt
+      ? { status: 'error', reason: { kind: 'history', detail: historyMessage } }
+      : record.debug && record.debug.status === 'running'
         ? { status: 'paused', reason: { kind: 'restored' } }
         : record.debug && record.debug.status
           ? record.debug
@@ -510,9 +815,20 @@ export class Studio {
       budget: clampInt(record.budget ?? DEFAULT_BUDGET, 1, 1_000_000),
       events: [],
       notice: null,
+      historyView: this.history?.describe() ?? null,
     };
     this.emit();
-    this.notify('success', `已恢复存档“${record.name}”：PC=${machine.pc}，已执行 ${machine.steps} 条，可继续单步或运行。`);
+    if (historyCorrupt) {
+      this.notify(
+        'error',
+        `存档“${record.name}”的反向历史校验失败：${historyMessage}。机器态已恢复，但反向调试已停止；请重置或重新装载后重建历史。`,
+      );
+    } else {
+      this.notify(
+        'success',
+        `已恢复存档“${record.name}”：PC=${machine.pc}，已执行 ${machine.steps} 条；分支树、调试补丁、观察命中与回退位置已还原，可继续反向调试或单步/运行。`,
+      );
+    }
     return record;
   }
 

@@ -132,6 +132,8 @@ export function applyDecoded(machine: MachineState, op: DecodedOp): { machine: M
   const mem = machine.mem.slice();
   const regChanges: ChangeSet['regs'] = [];
   const memChanges: ChangeSet['mem'] = [];
+  // 所有 STORE 写入（包括写相同值），旧值逐一记录，供反向历史与“上次写入”查询
+  const writes: ChangeSet['writes'] = [];
   const pcFrom = machine.pc;
   let pcTo = pcFrom + 1;
   let halted = machine.halted;
@@ -156,6 +158,7 @@ export function applyDecoded(machine: MachineState, op: DecodedOp): { machine: M
     case 'STORE': {
       const from = mem[op.addr];
       const to = regs[op.rs] & WORD_MASK;
+      writes.push({ addr: op.addr, from, to, rs: op.rs });
       if (from !== to) memChanges.push({ addr: op.addr, from, to });
       mem[op.addr] = to;
       break;
@@ -178,7 +181,7 @@ export function applyDecoded(machine: MachineState, op: DecodedOp): { machine: M
     fetchError: null,
   };
 
-  return { machine: next, changes: { regs: regChanges, mem: memChanges, pcFrom, pcTo } };
+  return { machine: next, changes: { regs: regChanges, mem: memChanges, writes, pcFrom, pcTo } };
 }
 
 function makeInstructionEvent(seq: number, op: DecodedOp, changes: ChangeSet): TraceEvent {
@@ -206,7 +209,7 @@ function makeFetchResult(machine: MachineState, length: number): StepResult {
     op: null,
     text: `取指失败：PC=${pc}`,
     explanation: `下一次取指的 PC=${pc} 已经超出只读指令数组（长度 ${length}，合法下标 0..${length - 1}）。本次取指没有执行任何指令，寄存器、内存、PC 均保持不变；请检查程序是否缺少 HALT 或跳转目标。`,
-    changes: { regs: [], mem: [], pcFrom: pc, pcTo: pc },
+    changes: { regs: [], mem: [], writes: [], pcFrom: pc, pcTo: pc },
   };
   return { kind: 'fetch', machine: next, event };
 }

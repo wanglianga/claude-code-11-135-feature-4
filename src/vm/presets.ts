@@ -99,6 +99,63 @@ export const FALL_OFF_PRESET: Preset = {
   ].join('\n'),
 };
 
+/**
+ * 反向调试题目用例：内存[7] 依次被写 1（0→1，值改变）、再写 1（1→1，
+ * 同值写入但仍是一次实际 STORE）、再写 2（1→2，值改变）。
+ * 用于区分“上一次实际写入”（命中最后一次 STORE，含同值写）与“上一次值改变”
+ * （跳过同值写）；配合回退到第 3 步可清楚看到两条查询指向不同步骤。
+ */
+export const REVERSE_MEM7_SOURCE = [
+  '; 反向调试用例：追踪内存[7] 的写入与值改变',
+  '; 步骤2: STORE 7,R0 把 0 写成 1（写入且改变）',
+  '; 步骤3: STORE 7,R0 再写 1（同值写入：算写入，但不算值改变）',
+  '; 步骤5: STORE 7,R0 把 1 写成 2（写入且改变）',
+  'MOV R0, 1',
+  'STORE 7, R0',
+  'STORE 7, R0',
+  'MOV R0, 2',
+  'STORE 7, R0',
+  'HALT',
+  '',
+].join('\n');
+
+export const REVERSE_MEM7_PRESET: Preset = {
+  id: 'reverse-mem7',
+  name: '反向调试用例 · 内存7 写入/改变',
+  tag: '反向调试',
+  description:
+    '内存[7] 经历 0→1、再写 1（同值）、再写 2。在“反向调试”页用“按地址找上一次写入”与“地址值改变观察”可区分同值 STORE；回退到第 3 步后两条查询分别命中第 3 步（写入）与第 2 步（改变）。',
+  source: REVERSE_MEM7_SOURCE,
+};
+
+/**
+ * 反向调试量化用例：3 条初始化 + 循环体 3 条 ×332 轮 + HALT = 恰好 1000 个成功步骤，
+ * 全程只写内存地址 7（每轮写当前计数器）。差分模式（间隔 64）下跳到第 537 步时，
+ * 最近检查点为 #512，需从检查点重放 25 条指令；用于核对历史保存量与重放指令数。
+ */
+export const REVERSE_THOUSAND_SOURCE = [
+  '; 反向调试量化用例：恰好 1000 步，只写地址 7',
+  '; R0=计数器(332..1)  R3=65535(即 -1)  R1 未参与写内存',
+  'MOV R0, 332',
+  'MOV R3, 65535',
+  'MOV R1, 0',
+  'loop:',
+  'STORE 7, R0',
+  'ADD R0, R3',
+  'JNZ R0, loop',
+  'HALT',
+  '',
+].join('\n');
+
+export const REVERSE_THOUSAND_PRESET: Preset = {
+  id: 'reverse-thousand',
+  name: '反向调试量化用例 · 千步单地址（跳537）',
+  tag: '反向调试',
+  description:
+    '恰好 1000 个成功步骤且只写地址 7。建议把速度调到“极速”后连续运行到 HALT，在反向调试页用差分+64 间隔跳到步骤 537：最近检查点 #512、重放 25 条；页面统计与自动化测试记录历史保存量（差分约 249KB / 全快照约 851KB 序列化）。',
+  source: REVERSE_THOUSAND_SOURCE,
+};
+
 export const ERROR_DEMO_PRESET: Preset = {
   id: 'error-demo',
   name: '错误示例（装载前拒绝）',
@@ -121,6 +178,8 @@ export const ERROR_DEMO_PRESET: Preset = {
 
 export const PRESETS: Preset[] = [
   WRAP_PRESET,
+  REVERSE_MEM7_PRESET,
+  REVERSE_THOUSAND_PRESET,
   HOT_LOOP_PRESET,
   SUM_LOAD_PRESET,
   FALL_OFF_PRESET,

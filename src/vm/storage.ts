@@ -4,6 +4,7 @@
  * 因此刷新页面后仍可回到当时的 PC、寄存器、内存与暂停原因继续调试。
  */
 import { DebugState, EngineMode, MachineState } from './types';
+import type { HistorySegmentData } from './history';
 import { newId } from './util';
 
 const DB_NAME = 'asm-studio-db';
@@ -33,6 +34,8 @@ export interface SavedSessionRecord {
   machine: MachineState;
   /** 调试器状态/暂停原因 */
   debug: DebugState;
+  /** 反向调试历史段（分支树/补丁/观察/回退位置/检查点）；旧存档可能没有 */
+  history?: HistorySegmentData | null;
 }
 
 /** 列表用的轻量元信息（不含大数组也无妨，记录本身不大）。 */

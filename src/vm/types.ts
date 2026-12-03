@@ -116,7 +116,10 @@ export type PauseReasonKind =
   | 'fetch'
   | 'halt'
   | 'user'
-  | 'restored';
+  | 'restored'
+  | 'reverse'
+  | 'patch'
+  | 'history';
 
 export interface PauseReason {
   kind: PauseReasonKind;
@@ -128,6 +131,10 @@ export interface PauseReason {
   budget?: number;
   /** 取指越界时指令数组长度 */
   length?: number;
+  /** 反向调试定位到的连续步骤号 */
+  seq?: number;
+  /** 历史损坏原因（kind === 'history' 时） */
+  detail?: string;
 }
 
 export interface DebugState {
@@ -137,10 +144,24 @@ export interface DebugState {
 
 export type EngineMode = 'decode' | 'blocks';
 
+/** 一次内存写入的完整记录（STORE 无论是否改变值都记录，旧值必须落历史）。 */
+export interface MemWrite {
+  addr: number;
+  /** 写入前该地址的值（回退时靠它还原，不能用当前内存反推） */
+  from: number;
+  /** 写入后的值 */
+  to: number;
+  /** STORE 源寄存器下标（补丁写入无此项） */
+  rs?: RegIndex;
+}
+
 /** 一条指令执行造成的状态差异（用于寄存器/内存差异展示） */
 export interface ChangeSet {
   regs: Array<{ index: RegIndex; from: number; to: number }>;
+  /** 仅包含值实际发生变化的内存差异（UI 差异展示用） */
   mem: Array<{ addr: number; from: number; to: number }>;
+  /** 本步全部 STORE 写入（含 from === to 的同值写；“上次实际写入”查询用它） */
+  writes: MemWrite[];
   pcFrom: number;
   pcTo: number;
 }

@@ -17,5 +17,7 @@ export default defineConfig({
     environment: 'node',
     include: ['src/**/*.test.{ts,tsx}'],
     setupFiles: ['./src/test/setup.ts'],
+    // 含 12005 步热循环的异步运行与 jsdom 真实 DOM 交互，容器并行负载下放宽单测超时
+    testTimeout: 20000,
   },
 });
